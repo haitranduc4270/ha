@@ -2,20 +2,70 @@
 Tải SEC EDGAR filings dạng TXT qua API chính thức (không dùng thư viện sec_edgar_downloader).
 - Submissions API: https://data.sec.gov/submissions/CIK{cik}.json
 - File TXT: https://www.sec.gov/Archives/edgar/data/{cik}/{accession}.txt
-- Tuân thủ: User-Agent bắt buộc, tối đa 10 requests/giây.
+- Tuân thủ SEC: User-Agent bắt buộc; rate limit tối đa 10 requests/giây (dùng 8 req/s có margin).
+  Ref: https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data
 """
 
+import json
 import os
 import re
 import time
+
+# Tắt proxy môi trường trước khi import requests (tránh lỗi proxy 127.0.0.1)
+for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+    os.environ.pop(_k, None)
+
 import requests
+import sys
+
+# Windows: in tiếng Việt được trên console
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+# Session không dùng proxy hệ thống — dùng cho mọi request tới SEC
+_session = requests.Session()
+_session.trust_env = False
+_session.headers.update({
+    "User-Agent": "Haposoft haitd@haposoft.com",
+    "Accept-Encoding": "gzip, deflate",
+})
+_session.proxies = {"http": None, "https": None}
 
 # --- Cấu hình ---
-OUTPUT_DIR = "D:/ha"
+OUTPUT_DIR = "D:/ha/dataset"
 FORM_TYPE = "10-K"
 AMOUNT = 23
-# SEC EDGAR chủ yếu có công ty US; mã HK/AX có thể không có trên SEC. Dùng ticker US (AAPL, MSFT) hoặc CIK số.
-EQUITY_IDS = ["AAPL"]
+# Đường dẫn file danh sách công ty (2 công ty đầu tiên dùng làm EQUITY_IDS)
+COMPANY_TICKERS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "source", "company_tickers.json")
+
+
+def _load_equity_ids_from_tickers(path, limit=2):
+    """Lấy `limit` công ty đầu tiên từ file company_tickers.json; trả về list CIK (10 chữ số)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except Exception:
+        return []
+    # Format: {"0": {"cik_str": 320193, "ticker": "AAPL", ...}, "1": {...}, ...}
+    keys = sorted(data.keys(), key=lambda k: int(k) if k.isdigit() else 0)
+    ids = []
+    for k in keys[:limit]:
+        v = data.get(k)
+        if not v or "cik_str" not in v:
+            continue
+        cik = str(v["cik_str"]).zfill(10)
+        ids.append(cik)
+    return ids
+
+
+EQUITY_IDS = _load_equity_ids_from_tickers(COMPANY_TICKERS_PATH, limit=2)
+if not EQUITY_IDS:
+    EQUITY_IDS = []  # fallback nếu không đọc được file
 
 # SEC yêu cầu khai báo User-Agent (bắt buộc)
 HEADERS = {
@@ -24,8 +74,14 @@ HEADERS = {
     "Host": "www.sec.gov",
 }
 
-# Giới hạn 10 requests/giây
-SEC_DELAY = 0.11
+# --- Rate limit (SEC chính thức: tối đa 10 requests/giây) ---
+# Nguồn: https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data
+# "Current max request rate: 10 requests/second." — vượt có thể bị giới hạn theo IP.
+SEC_MAX_REQUESTS_PER_SECOND = 10
+# Dùng dưới ngưỡng: 8 req/s → delay 1/8 = 0.125s giữa mỗi request (có margin an toàn)
+SEC_TARGET_RPS = min(8, SEC_MAX_REQUESTS_PER_SECOND - 1)
+SEC_DELAY = 1.0 / SEC_TARGET_RPS  # 0.125 giây
+NO_PROXY = {"http": None, "https": None}
 
 
 def _rate_limit():
@@ -36,7 +92,7 @@ def get_ticker_to_cik():
     """Lấy mapping ticker -> CIK từ company_tickers.json (chỉ US)."""
     url = "https://www.sec.gov/files/company_tickers.json"
     try:
-        r = requests.get(url, headers=HEADERS, timeout=15)
+        r = _session.get(url, timeout=15)
         _rate_limit()
         if r.status_code != 200:
             return {}
@@ -61,7 +117,7 @@ def get_cik_from_browse_edgar(ticker):
         f"?action=getcompany&company={ticker}&type={FORM_TYPE}&dateb=&owner=exclude&count=1"
     )
     try:
-        r = requests.get(url, headers=HEADERS, timeout=15)
+        r = _session.get(url, timeout=15)
         _rate_limit()
         if r.status_code != 200:
             return None
@@ -85,31 +141,47 @@ def get_cik(equity_id, ticker_to_cik):
     return get_cik_from_browse_edgar(equity_id)
 
 
+def _parse_filings_from_data(data, form_type, amount):
+    """Parse danh sách filings từ data JSON (dùng chung cho API và file local)."""
+    filings = data.get("filings") or {}
+    recent = filings.get("recent") or {}
+    forms = recent.get("form") or []
+    accessions = recent.get("accessionNumber") or []
+    dates = recent.get("filingDate") or []
+    result = []
+    for i, form in enumerate(forms):
+        if (form or "").upper() != form_type.upper():
+            continue
+        if len(result) >= amount:
+            break
+        acc = accessions[i] if i < len(accessions) else None
+        date = dates[i] if i < len(dates) else ""
+        if acc:
+            result.append({"accession": acc, "date": date})
+    return result
+
+
 def get_filings(cik, form_type=FORM_TYPE, amount=AMOUNT):
-    """Lấy danh sách filings từ Submissions API (data.sec.gov)."""
+    """Lấy danh sách filings: ưu tiên file local CIK{cik}.json, không có thì gọi API."""
+    local_path = os.path.join(OUTPUT_DIR, f"CIK{cik}.json")
+    if os.path.isfile(local_path):
+        try:
+            with open(local_path, encoding="utf-8") as f:
+                data = json.load(f)
+            result = _parse_filings_from_data(data, form_type, amount)
+            if result:
+                print(f"  [Dùng file local] {os.path.basename(local_path)} → {len(result)} {form_type}")
+            return result
+        except Exception as e:
+            print(f"  [Cảnh báo] Đọc file local lỗi: {e}")
     url = f"https://data.sec.gov/submissions/CIK{cik}.json"
     try:
-        r = requests.get(url, headers=HEADERS, timeout=15)
+        r = _session.get(url, timeout=15)
         _rate_limit()
         if r.status_code != 200:
             return []
         data = r.json()
-        filings = data.get("filings") or {}
-        recent = filings.get("recent") or {}
-        forms = recent.get("form") or []
-        accessions = recent.get("accessionNumber") or []
-        dates = recent.get("filingDate") or []
-        result = []
-        for i, form in enumerate(forms):
-            if (form or "").upper() != form_type.upper():
-                continue
-            if len(result) >= amount:
-                break
-            acc = accessions[i] if i < len(accessions) else None
-            date = dates[i] if i < len(dates) else ""
-            if acc:
-                result.append({"accession": acc, "date": date})
-        return result
+        return _parse_filings_from_data(data, form_type, amount)
     except Exception as e:
         print(f"  [Lỗi Submissions API] {e}")
         return []
@@ -123,7 +195,7 @@ def download_txt_filing(cik, accession, label, output_dir):
     filename = f"{label}_{safe_acc}.txt"
     filepath = os.path.join(output_dir, filename)
     try:
-        r = requests.get(url, headers=HEADERS, timeout=60)
+        r = _session.get(url, timeout=60)
         _rate_limit()
         if r.status_code != 200:
             print(f"    ✗ HTTP {r.status_code}: {filename}")
@@ -139,9 +211,12 @@ def download_txt_filing(cik, accession, label, output_dir):
 
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    if not EQUITY_IDS:
+        print("Không có mã nào từ source/company_tickers.json (kiểm tra đường dẫn hoặc limit).")
+        return
     print("Đang tải danh sách ticker/CIK từ SEC...")
     ticker_to_cik = get_ticker_to_cik()
-    print(f"Bắt đầu xử lý {len(EQUITY_IDS)} mã: {EQUITY_IDS}")
+    print(f"Bắt đầu xử lý {len(EQUITY_IDS)} mã (từ source/company_tickers.json): {EQUITY_IDS}")
     print("=" * 60)
 
     success_files = 0
@@ -157,7 +232,6 @@ def main():
             failed_entities += 1
             continue
 
-        print(cik)
         filings = get_filings(cik, form_type=FORM_TYPE, amount=AMOUNT)
         if not filings:
             print(f"  ✗ Không có filing {FORM_TYPE}")
