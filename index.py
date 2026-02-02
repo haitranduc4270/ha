@@ -11,6 +11,8 @@ import os
 import re
 import time
 
+import pandas as pd
+
 # Tắt proxy môi trường trước khi import requests (tránh lỗi proxy 127.0.0.1)
 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
     os.environ.pop(_k, None)
@@ -38,32 +40,39 @@ _session.proxies = {"http": None, "https": None}
 OUTPUT_DIR = "D:/ha/dataset"
 FORM_TYPE = "10-K"
 AMOUNT = 23
-# Đường dẫn file danh sách công ty (2 công ty đầu tiên dùng làm EQUITY_IDS)
-COMPANY_TICKERS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "source", "company_tickers.json")
+# Đường dẫn file danh sách công ty CSV (cột Mã CIK (SEC) dùng làm EQUITY_IDS)
+COMPANIES_CSV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "source", "companies.csv")
+
+# Tên cột CIK trong CSV
+CSV_CIK_COLUMN = "Mã CIK (SEC)"
+# Số dòng đầu đọc từ CSV: None = đọc hết, n = chỉ đọc n dòng đầu
+CSV_TOP_N = 375
 
 
-def _load_equity_ids_from_tickers(path, limit=2):
-    """Lấy `limit` công ty đầu tiên từ file company_tickers.json; trả về list CIK (10 chữ số)."""
+def _load_equity_ids_from_csv(path, cik_column=CSV_CIK_COLUMN, top_n=None):
+    """Đọc danh sách CIK từ file CSV bằng pandas; trả về list CIK (10 chữ số). top_n: chỉ lấy n dòng đầu (None = hết)."""
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        df = pd.read_csv(path, encoding="utf-8-sig")
+        if top_n is not None:
+            df = df.head(top_n)
+        if cik_column not in df.columns:
+            return []
+        ids = []
+        for raw in df[cik_column].dropna().astype(str):
+            raw = (raw or "").strip()
+            if not raw:
+                continue
+            cik = "".join(c for c in raw if c.isdigit()).zfill(10)
+            if len(cik) == 10:
+                ids.append(cik)
+        return ids
     except FileNotFoundError:
         return []
     except Exception:
         return []
-    # Format: {"0": {"cik_str": 320193, "ticker": "AAPL", ...}, "1": {...}, ...}
-    keys = sorted(data.keys(), key=lambda k: int(k) if k.isdigit() else 0)
-    ids = []
-    for k in keys[:limit]:
-        v = data.get(k)
-        if not v or "cik_str" not in v:
-            continue
-        cik = str(v["cik_str"]).zfill(10)
-        ids.append(cik)
-    return ids
 
 
-EQUITY_IDS = _load_equity_ids_from_tickers(COMPANY_TICKERS_PATH, limit=2)
+EQUITY_IDS = _load_equity_ids_from_csv(COMPANIES_CSV_PATH, top_n=CSV_TOP_N)
 if not EQUITY_IDS:
     EQUITY_IDS = []  # fallback nếu không đọc được file
 
@@ -212,11 +221,11 @@ def download_txt_filing(cik, accession, label, output_dir):
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     if not EQUITY_IDS:
-        print("Không có mã nào từ source/company_tickers.json (kiểm tra đường dẫn hoặc limit).")
+        print("Không có mã nào từ source/companies.csv (kiểm tra đường dẫn hoặc cột Mã CIK (SEC)).")
         return
     print("Đang tải danh sách ticker/CIK từ SEC...")
     ticker_to_cik = get_ticker_to_cik()
-    print(f"Bắt đầu xử lý {len(EQUITY_IDS)} mã (từ source/company_tickers.json): {EQUITY_IDS}")
+    print(f"Bắt đầu xử lý {len(EQUITY_IDS)} mã (từ source/companies.csv): {EQUITY_IDS[:5]}{'...' if len(EQUITY_IDS) > 5 else ''}")
     print("=" * 60)
 
     success_files = 0

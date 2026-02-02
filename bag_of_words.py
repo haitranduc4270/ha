@@ -11,6 +11,7 @@ import os
 import re
 import sys
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 # Thư mục báo cáo (input); thư mục ghi file .bow.json (output)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -31,17 +32,27 @@ MARKUP_WORDS = frozenset(
     "font style px span padding pt size div td bottom align family left vertical top text us next din pro serif sans http right fasb light gaap role org color background efd xmlns xlink href id class width height margin border display none".split()
 )
 FILTER_MARKUP = True
+# Số process xử lý song song (None = số CPU)
+N_JOBS = None
+
+# Regex pre-compile (tránh compile mỗi lần)
+_TAG_RE = re.compile(r"<[^>]+>")
+_WORD_RE = re.compile(r"[a-z]+")
 
 
-def strip_tags(text: str) -> str:
-    """Gỡ thẻ HTML/XML, thay bằng khoảng trắng."""
-    return re.sub(r"<[^>]+>", " ", text or "")
-
-
-def tokenize(text: str) -> list[str]:
-    """Tách thành từ: chỉ chuỗi chữ cái, lowercase."""
-    text = (text or "").lower()
-    return re.findall(r"[a-z]+", text)
+def _word_iter(segments, min_len, stopwords, markup_words):
+    """Generator: yield từ hợp lệ từ các segment (giữa thẻ), không tạo list khổng lồ."""
+    for seg in segments:
+        seg_lower = seg.lower()
+        for m in _WORD_RE.finditer(seg_lower):
+            w = m.group()
+            if len(w) < min_len:
+                continue
+            if stopwords and w in stopwords:
+                continue
+            if markup_words and w in markup_words:
+                continue
+            yield w
 
 
 def build_bow(
@@ -50,15 +61,25 @@ def build_bow(
     stopwords: frozenset | None = STOPWORDS if USE_STOPWORDS else None,
     markup_words: frozenset | None = MARKUP_WORDS if FILTER_MARKUP else None,
 ) -> dict[str, int]:
-    """Xây bag-of-words: {word: count}. Lọc từ ngắn, stopwords và từ markup."""
-    text = strip_tags(text)
-    words = tokenize(text)
-    if stopwords:
-        words = [w for w in words if w not in stopwords]
-    if markup_words:
-        words = [w for w in words if w not in markup_words]
-    words = [w for w in words if len(w) >= min_len]
-    return dict(Counter(words))
+    """Xây bag-of-words: {word: count}. Một lần quét, generator → Counter (ít bộ nhớ, nhanh hơn)."""
+    segments = _TAG_RE.split(text or "")
+    gen = _word_iter(segments, min_len, stopwords, markup_words)
+    return dict(Counter(gen))
+
+
+def _process_one(args):
+    """Xử lý một file (dùng trong process pool)."""
+    path, out_path, name = args
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+        bow = build_bow(text)
+        sorted_bow = dict(sorted(bow.items(), key=lambda x: (-x[1], x[0])))
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(sorted_bow, f, ensure_ascii=False, indent=0)
+        return (name, len(bow), None)
+    except Exception as e:
+        return (name, 0, str(e))
 
 
 def main():
@@ -72,29 +93,32 @@ def main():
         print(f"Không tìm thấy thư mục: {DATASET_DIR}")
         return
 
-    txt_files = [f for f in os.listdir(DATASET_DIR) if f.endswith(".txt")]
+    txt_files = sorted(f for f in os.listdir(DATASET_DIR) if f.endswith(".txt"))
     if not txt_files:
         print(f"Không có file .txt nào trong {DATASET_DIR}")
         return
 
     os.makedirs(BOW_OUTPUT_DIR, exist_ok=True)
-    print(f"Đang xử lý {len(txt_files)} file từ {DATASET_DIR} → {BOW_OUTPUT_DIR}...")
-    for name in sorted(txt_files):
-        path = os.path.join(DATASET_DIR, name)
-        out_name = os.path.splitext(name)[0] + ".bow.json"
-        out_path = os.path.join(BOW_OUTPUT_DIR, out_name)
-        try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                text = f.read()
-            bow = build_bow(text)
-            # Sắp xếp theo count giảm dần (dễ đọc)
-            sorted_bow = dict(sorted(bow.items(), key=lambda x: (-x[1], x[0])))
-            with open(out_path, "w", encoding="utf-8") as f:
-                json.dump(sorted_bow, f, ensure_ascii=False, indent=0)
-            print(f"  ✓ {name} → {out_name} ({len(bow)} từ)")
-        except Exception as e:
-            print(f"  ✗ {name}: {e}")
-
+    n_jobs = N_JOBS if N_JOBS is not None else max(1, (os.cpu_count() or 4) - 1)
+    tasks = [
+        (
+            os.path.join(DATASET_DIR, name),
+            os.path.join(BOW_OUTPUT_DIR, os.path.splitext(name)[0] + ".bow.json"),
+            name,
+        )
+        for name in txt_files
+    ]
+    print(f"Đang xử lý {len(txt_files)} file từ {DATASET_DIR} → {BOW_OUTPUT_DIR} (n_jobs={n_jobs})...")
+    done = 0
+    with ProcessPoolExecutor(max_workers=n_jobs) as executor:
+        for future in as_completed(executor.submit(_process_one, t) for t in tasks):
+            name, n_words, err = future.result()
+            done += 1
+            if err:
+                print(f"  ✗ {name}: {err}")
+            else:
+                out_name = os.path.splitext(name)[0] + ".bow.json"
+                print(f"  ✓ {name} → {out_name} ({n_words} từ) [{done}/{len(txt_files)}]")
     print("Xong.")
 
 
